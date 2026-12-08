@@ -1,6 +1,6 @@
 # RAG Study Topics
 
-## What an LLM Does and What It Cannot Know
+## basics before starting the rag
 
 ### 1. What is an LLM?
 
@@ -36,9 +36,13 @@
 tokenization -> embedding -> positional information(information about token positions is added so the model understands word order) -> attention mechanism (the model identifies relationsship between tokens and determines which tokens are relevant to one another) -> feed-forward network: the model further processes the information learned through attention->output(the processes information is used for a task, such as predicting the next token in an LLM).
 -  **Why:** Transformers allow LLMs to process language and understand contextual relationships between tokens, making them effective for tasks such as text generation, translation, and question answering.
 
-###  Attention
+### Attention Mechanism
 
-- **What:** Attention is a mechanism in neural networks that dynamically calculates the relevence of different tokens to one another, allowing the model to build context-aware representations.
+- **What:** Attention is a mechanism that calculates how relevant tokens are to one another, allowing the model to build contextual representations.
+
+- **How:** The model generates Query (Q), Key (K), and Value (V) vectors from token representations. It compares Queries with Keys to calculate relevance scores. Softmax converts these scores into attention weights, which are applied to the corresponding Value vectors. The weighted values are then combined to produce contextual representations.
+
+- **Why:** Attention allows LLMs to understand relationships between tokens and interpret words based on their surrounding context.
 
 
 ### Inference and Text Generation
@@ -51,6 +55,7 @@ tokenization -> embedding -> positional information(information about token posi
 
 ### LLM API
 
+## RAG
 2. What RAG Is and Why It’s Useful
 3. PDF Text Extraction and Its Limitations
 4. Chunking: Chunk Size, Overlap, and Why They Matter
