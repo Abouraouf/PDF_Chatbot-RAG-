@@ -56,7 +56,9 @@ tokenization -> embedding -> positional information(information about token posi
 ### LLM API
 
 ## RAG
+1. what happens when you enter a prompt ?, what is the purpuce of contexts
 2. What RAG Is and Why It’s Useful
+3. what is langchain ??
 3. PDF Text Extraction and Its Limitations
 4. Chunking: Chunk Size, Overlap, and Why They Matter
 5. Embeddings: What They Represent and Why Similar Meanings Can Have Similar Vectors
