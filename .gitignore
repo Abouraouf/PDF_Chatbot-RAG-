@@ -1,5 +1,17 @@
 .env
+.env.*
+!.env.example
 .venv/
+.venv-*/
+venv/
+env/
 __pycache__/
 *.py[cod]
 ideas.md
+*.log
+*.pdf
+*.sqlite*
+*.db
+uploads/
+data/
+models/

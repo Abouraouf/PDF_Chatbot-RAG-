@@ -40,8 +40,8 @@ class Chunk(Base):
         index=True,
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    # gemini-embedding-001 returns 3072 dimensions by default; keep this pgvector
-    # column aligned with the embedding output used for both documents and queries.
-    embedding: Mapped[list[float] | None] = mapped_column(Vector(3072), nullable=True)
+    # all-MiniLM-L6-v2 returns 384 dimensions; document and query vectors must
+    # use the same local model and dimension for valid similarity comparisons.
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(384), nullable=True)
 
     document: Mapped["Document"] = relationship(back_populates="chunks")
