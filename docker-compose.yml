@@ -16,7 +16,7 @@ services:
       retries: 5
 
   ollama:
-    image: ollama/ollama
+    image: ollama/ollama:0.40.26
     volumes:
       - ollama_data:/root/.ollama
     healthcheck:
@@ -36,8 +36,8 @@ services:
       LOCAL_EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
       LOCAL_EMBEDDING_MODEL_PATH: ${LOCAL_EMBEDDING_MODEL_PATH:-}
       OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-180}
-      HF_HOME: /models/ollama/huggingface
-      SENTENCE_TRANSFORMERS_HOME: /models/ollama/sentence-transformers
+      HF_HOME: /models/huggingface
+      SENTENCE_TRANSFORMERS_HOME: /models/sentence-transformers
     volumes:
       - model_cache:/models
     depends_on:
@@ -45,14 +45,6 @@ services:
         condition: service_healthy
       ollama:
         condition: service_healthy
-    develop:
-      watch:
-        - action: rebuild
-          path: .
-          ignore:
-            - .venv/
-            - __pycache__/
-            - .git/
 
 volumes:
   postgres_data:

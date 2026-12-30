@@ -1,155 +1,109 @@
 # PDF RAG Chatbot
 
-Ask questions about PDFs through a small FastAPI web app. The app extracts PDF
-text, splits it into overlapping chunks, creates local sentence-transformer
-embeddings, stores the chunks and vectors in PostgreSQL with pgvector, then
-retrieves relevant chunks for a question. A local Ollama model generates an
-answer from the retrieved excerpts.
+Upload PDFs and ask questions about them. Answers come from the text of your
+documents, and each one shows the passages it was based on. Everything runs
+locally: no API key, and no document leaves your machine.
 
-> **Scope:** This is a local demo/learning project, not a production-ready or
-> public hosting service. It has no user authentication or document ownership:
-> every question searches across all documents in the shared database.
+![A question answered from an uploaded PDF, with its sources](docs/screenshot.png)
+
+> This is a local learning project, not a hosted service. It has no user
+> accounts, and every question searches all uploaded documents.
 
 ## How it works
 
 ```text
-PDF upload ──> PyPDF text extraction ──> chunking ──> local embeddings
-                                                       │
-                                                       ▼
-Question ──> local embedding ──> pgvector nearest chunks ──> Ollama answer
+PDF ──> extract text ──> split into chunks ──> embed ──> PostgreSQL + pgvector
+                                                              │
+Question ──> embed ──> find the 5 closest chunks <────────────┘
+                              │
+                              └──> Ollama writes an answer from those chunks
 ```
 
-1. `POST /upload` accepts a PDF and extracts text with PyPDF.
-2. `RecursiveCharacterTextSplitter` makes 1,000-character chunks with 150
-   characters of overlap.
-3. `sentence-transformers/all-MiniLM-L6-v2` embeds each chunk locally into a
-   normalized 384-dimensional vector.
-4. SQLAlchemy stores document metadata, chunk text, and vectors in PostgreSQL.
-5. `POST /ask` embeds the question with the same model and uses pgvector cosine
-   distance to retrieve the five nearest chunks.
-6. Ollama receives those excerpts and is instructed to answer from them, or say
-   it does not know when they do not contain the answer. The response includes
-   the answer and source chunks.
+| Part | Technology |
+| --- | --- |
+| Web UI | React, Vite |
+| API | FastAPI |
+| PDF text and chunking | pypdf, LangChain text splitters |
+| Embeddings | Sentence Transformers (`all-MiniLM-L6-v2`) |
+| Storage and vector search | PostgreSQL 16, pgvector |
+| Answers | Ollama (`qwen2.5:1.5b` by default) |
 
-All inference is local; no hosted AI API key is required. The embedding model
-is downloaded on first startup unless a local model directory is configured.
+## Quick start
 
-## Stack
+You need Docker with Docker Compose, and about 10 GB of free disk space. If you
+have the older standalone Compose, type `docker-compose` instead of
+`docker compose`.
 
-- **FastAPI** and **Uvicorn** — HTTP API and the included browser UI
-- **PyPDF** — PDF text extraction
-- **LangChain text splitters** — chunking
-- **Sentence Transformers** — local text embeddings
-- **PostgreSQL 16 + pgvector** — persistent text/vector storage and similarity
-  search
-- **Ollama** — local answer-generation model
-- **Docker Compose** — app, database, and Ollama services
+1. Get the code and create your settings file:
 
-## Quick start (Docker Compose)
+   ```sh
+   git clone https://github.com/Abouraouf/PDF_Chatbot-RAG-.git
+   cd PDF_Chatbot-RAG-
+   cp .env.example .env
+   ```
 
-### Prerequisites
+   Open `.env` and set `POSTGRES_PASSWORD`. Use only letters and numbers, because
+   the password becomes part of a URL.
 
-- Docker Engine
-- Docker Compose plugin
-- Enough disk space for container images and local AI models
+2. Start the app. The first start downloads images and the embedding model, so
+   it can take a while.
 
-### 1. Configure the database
+   ```sh
+   docker compose up -d --build
+   ```
 
-```sh
-cp .env.example .env
-```
+3. Download the chat model (about 1 GB, first time only):
 
-Edit `.env` and replace `POSTGRES_PASSWORD` with a private, strong password.
-Do not commit `.env`; it is ignored by Git.
+   ```sh
+   docker compose exec ollama ollama pull qwen2.5:1.5b
+   ```
 
-### 2. Start the services
+4. Open <http://localhost:8000>, upload a PDF, and ask a question.
 
-```sh
-docker compose up --build
-```
+To stop the app, run `docker compose down`. Your documents and models are kept.
+Adding `--volumes` permanently deletes them.
 
-Compose starts PostgreSQL, Ollama, and FastAPI. On first use, the embedding
-model may need to download, so app startup can take a while.
+If something goes wrong, check `docker compose logs app`.
 
-### 3. Download the chat model
+## Configuration
 
-The Ollama container starts the model server but does not automatically pull
-the configured chat model. In another terminal, run:
+Set these in `.env`:
 
-```sh
-docker compose exec ollama ollama pull qwen2.5:1.5b
-```
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD` | Database password | Required |
+| `POSTGRES_DB`, `POSTGRES_USER` | Database name and user | `pdf_chatbot` |
+| `POSTGRES_PORT` | Database port on your machine | `5432` |
+| `APP_PORT` | App port on your machine | `8000` |
+| `OLLAMA_CHAT_MODEL` | Chat model; pull it into Ollama first | `qwen2.5:1.5b` |
+| `OLLAMA_TIMEOUT_SECONDS` | Longest wait for an answer | `180` |
+| `LOCAL_EMBEDDING_MODEL` | Embedding model; must output 384 dimensions | `sentence-transformers/all-MiniLM-L6-v2` |
+| `LOCAL_EMBEDDING_MODEL_PATH` | Embedding model folder to use instead of downloading. With Docker, it must be mounted into the `app` container | Empty |
 
-If the app started before the model was available and exited, start it again:
+The default embedding model is trained mainly on English. For other languages,
+try `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`. Vectors from
+different models cannot be compared, so start with an empty database after
+changing it.
 
-```sh
-docker compose up -d app
-```
+## API
 
-### 4. Open and check the app
+Interactive documentation is at <http://localhost:8000/docs>.
 
-- Web UI: <http://localhost:8000>
-- API docs: <http://localhost:8000/docs>
-- Database health: <http://localhost:8000/health>
-
-The UI can ask questions. Upload PDFs using the `/upload` endpoint in the API
-docs or with the command-line example below.
-
-To stop the stack, press `Ctrl+C` or run `docker compose down`. This preserves
-database and model volumes. **Do not run `docker compose down --volumes` unless
-you intend to delete persisted PDF text/vectors and downloaded models.** The
-Makefile's `remove` target runs the volume-deleting form of `down`.
-
-## Upload and ask with curl
-
-Upload a PDF (replace the path with your own text-based PDF):
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /upload` | Index a PDF of up to 10 MB, sent as the form field `file` |
+| `POST /ask` | Answer a question of up to 2,000 characters |
+| `GET /health` | Check the database connection |
 
 ```sh
 curl -F 'file=@./document.pdf' http://localhost:8000/upload
-```
 
-Ask a question:
-
-```sh
 curl -H 'Content-Type: application/json' \
   -d '{"question":"What is this document about?"}' \
   http://localhost:8000/ask
 ```
 
-The upload response includes a document ID, filename, page count, and chunk
-count. The answer response includes `answer` plus `sources` with document ID,
-chunk ID, chunk content, and cosine distance.
-
-## API reference
-
-### `GET /`
-
-Serves the minimal browser-based question UI in `app/index.html`.
-
-### `GET /health`
-
-Checks PostgreSQL connectivity. Returns a healthy status when the database can
-be reached. This endpoint does not test answer generation.
-
-### `POST /upload`
-
-- Content type: `multipart/form-data`
-- Field: `file`
-- Limit: 10 MiB
-- Accepts PDF files with extractable text. Scanned/image-only PDFs are not OCR'd.
-
-The original PDF is processed in memory and is not retained by the app. Its
-extracted text and embeddings are stored in PostgreSQL.
-
-### `POST /ask`
-
-Request JSON:
-
-```json
-{"question": "What technologies are mentioned?"}
-```
-
-Questions must contain 1–2,000 characters. The response is shaped like:
+`/ask` returns the answer and its sources. A smaller distance is a closer match.
 
 ```json
 {
@@ -157,85 +111,59 @@ Questions must contain 1–2,000 characters. The response is shaped like:
   "sources": [
     {
       "document_id": 1,
+      "filename": "document.pdf",
       "chunk_id": 1,
-      "content": "Retrieved PDF text...",
+      "content": "Text from the PDF...",
       "cosine_distance": 0.24
     }
   ]
 }
 ```
 
-Smaller cosine distance means a closer vector match. When no chunks are
-indexed, the endpoint responds that no PDF content has been indexed and returns
-an empty `sources` array.
+## Development
 
-## Configuration
+```text
+app/         FastAPI app and database models
+frontend/    React UI
+tests/       API tests
+```
 
-The Compose file reads settings from `.env` or the shell environment:
-
-| Variable | Purpose | Default |
-| --- | --- | --- |
-| `POSTGRES_DB` | PostgreSQL database | `pdf_chatbot` |
-| `POSTGRES_USER` | PostgreSQL user | `pdf_chatbot` |
-| `POSTGRES_PASSWORD` | PostgreSQL password | Required; set privately in `.env` |
-| `POSTGRES_PORT` | Host port for PostgreSQL | `5432` |
-| `APP_PORT` | Host port for FastAPI | `8000` |
-| `OLLAMA_CHAT_MODEL` | Ollama model name; must be pulled into the Ollama service | `qwen2.5:1.5b` |
-| `OLLAMA_TIMEOUT_SECONDS` | Timeout for answer generation requests | `180` |
-| `LOCAL_EMBEDDING_MODEL` | Sentence Transformers model identifier | `sentence-transformers/all-MiniLM-L6-v2` |
-| `LOCAL_EMBEDDING_MODEL_PATH` | Optional path to an already-present local embedding model | Empty (download model by ID) |
-
-Compose sets `DATABASE_URL` and `OLLAMA_BASE_URL` for the app container. For a
-standalone Python run, set `DATABASE_URL` to a SQLAlchemy async PostgreSQL URL
-and configure `OLLAMA_BASE_URL` to the Ollama API base URL.
-
-## Run the FastAPI app outside Docker
-
-You need a PostgreSQL instance with pgvector and a reachable Ollama server.
-Configure the required environment variables, then:
+To run the app outside Docker, you need Python 3.11, Node.js 22.12 or newer,
+PostgreSQL with pgvector, and Ollama. Set `DATABASE_URL` and `OLLAMA_BASE_URL`
+in `.env`, then:
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install --upgrade pip
+# Linux: install the smaller CPU build of torch first
+python -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements-dev.txt
+(cd frontend && npm ci && npm run build)
 uvicorn app.main:app --reload
 ```
 
-The app creates the pgvector extension and tables on startup. It checks that
-the configured Ollama model is available before serving requests.
+For live reload while editing the UI, also run `npm run dev` in `frontend/`.
 
-## Persistence
+### Tests
 
-Compose uses named volumes:
+The tests use a real database and **drop its tables**, so give them a temporary
+one. The embedding and chat models are faked.
 
-- `postgres_data` stores document metadata, extracted text chunks, and vectors.
-- `ollama_data` stores downloaded Ollama models.
-- `model_cache` stores the downloaded Sentence Transformers model/cache.
+```sh
+docker run -d --rm --name pdf-rag-test -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_PASSWORD=test -e POSTGRES_DB=rag_test pgvector/pgvector:pg16
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:test@localhost:55432/rag_test \
+  python -m pytest
+docker stop pdf-rag-test
+```
 
-`docker compose down` keeps these volumes. `docker compose down --volumes`
-deletes them. The app does not provide a document-delete endpoint.
+## Limitations
 
-## Security and known limitations
-
-- **No authentication:** anyone who can reach the app can upload and query.
-- **Shared corpus:** all users/documents share one database; retrieval is not
-  scoped to an owner or session.
-- **Local demo only:** do not expose it to an untrusted network or upload
-  sensitive PDFs. Localhost port binding is a convenience, not app-level auth.
-- **No OCR:** image-only/scanned PDFs may produce no usable text.
-- **No upload deduplication or deletion UI:** repeated uploads create additional
-  database records.
-- **Prompt injection:** retrieved PDF text is treated as untrusted context, but
-  prompting alone is not a complete defense against malicious documents.
-
-Before turning this into a hosted service, add authentication, per-user access
-controls and document-scoped retrieval, abuse protection/rate limits, safe
-document lifecycle management, and an HTTPS deployment boundary.
-
-## Repository hygiene
-
-Do not commit `.env`, local PDFs, model files, virtual environments, or database
-data. `.env.example` contains configuration names and safe placeholders only.
-Review repository history before publication if it has ever contained private
-documents or credentials; deleting a file in the current tree does not remove
-it from Git history.
+- **No login:** anyone who can reach the app can upload and ask. Do not expose it
+  to an untrusted network.
+- **No OCR:** scanned PDFs without a text layer are rejected.
+- **No delete or duplicate check:** uploading a PDF twice stores it twice.
+- **No chat memory:** each question is answered on its own.
+- **Answers can be wrong:** the default model is small, and text inside a PDF can
+  try to mislead it. Check the sources.

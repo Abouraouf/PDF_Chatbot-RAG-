@@ -7,7 +7,6 @@ venv/
 env/
 __pycache__/
 *.py[cod]
-ideas.md
 *.log
 *.pdf
 *.sqlite*
@@ -15,3 +14,6 @@ ideas.md
 uploads/
 data/
 models/
+.vscode/
+node_modules/
+frontend/dist/

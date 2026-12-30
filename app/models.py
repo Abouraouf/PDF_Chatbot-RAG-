@@ -1,12 +1,8 @@
-# Learning note: Document represents an uploaded PDF; each Chunk belongs to one
-# Document. Read the model fields and relationships before building upload/storage
-# logic so you understand how persisted PDF text is organized.
-
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
@@ -24,11 +20,6 @@ class Document(Base):
         nullable=False,
     )
 
-    chunks: Mapped[list["Chunk"]] = relationship(
-        back_populates="document",
-        cascade="all, delete-orphan",
-    )
-
 
 class Chunk(Base):
     __tablename__ = "chunks"
@@ -43,5 +34,3 @@ class Chunk(Base):
     # all-MiniLM-L6-v2 returns 384 dimensions; document and query vectors must
     # use the same local model and dimension for valid similarity comparisons.
     embedding: Mapped[list[float] | None] = mapped_column(Vector(384), nullable=True)
-
-    document: Mapped["Document"] = relationship(back_populates="chunks")

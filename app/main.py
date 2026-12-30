@@ -4,21 +4,18 @@ from functools import lru_cache
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
+from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.staticfiles import StaticFiles
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
-from pydantic import BaseModel, Field
-from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, StringConstraints
 from sentence_transformers import SentenceTransformer
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.concurrency import run_in_threadpool
 import httpx
 
@@ -29,31 +26,24 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not set. See .env.example.")
+
+# The React build. Docker copies it here; locally `npm run build` creates it.
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 MAX_FILE_SIZE = 10 * 1024 * 1024
 EMBEDDING_DIMENSIONS = 384
+CHUNK_OVERLAP_TOKENS = 40
 EMBEDDING_MODEL = os.getenv(
     "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
 )
 EMBEDDING_MODEL_PATH = os.getenv("LOCAL_EMBEDDING_MODEL_PATH")
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", "qwen2.5:1.5b")
 OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180"))
 
-engine: AsyncEngine | None = (
-    create_async_engine(DATABASE_URL) if DATABASE_URL else None
-)
-
-# Create a session factory only when a database URL is configured. Each upload
-# opens its own session for the transaction that saves the document and chunks.
-SessionLocal = (
-    async_sessionmaker(engine, expire_on_commit=False) if engine else None
-)
-
-# Split extracted PDF text into overlapping passages before storing it.
-text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,
-    chunk_overlap=150,
-)
+engine = create_async_engine(DATABASE_URL)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
 @lru_cache(maxsize=1)
@@ -65,6 +55,33 @@ def get_embedding_model() -> SentenceTransformer:
         device="cpu",
         local_files_only=bool(EMBEDDING_MODEL_PATH),
     )
+
+
+def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
+    """Return a PDF's text and page count."""
+    reader = PdfReader(BytesIO(pdf_bytes))
+    pages = [page.extract_text() or "" for page in reader.pages]
+    # PostgreSQL text cannot hold NUL characters or unpaired surrogates, and
+    # some PDFs produce them.
+    content = "\n".join(pages).replace("\x00", "")
+    content = content.encode("utf-8", errors="ignore").decode("utf-8")
+    return content.strip(), len(pages)
+
+
+def split_text(content: str) -> list[str]:
+    """Split text into overlapping chunks the embedding model can read fully.
+
+    The model ignores everything past its token limit, so chunks are measured in
+    its own tokens. Characters per token vary widely between languages.
+    """
+    model = get_embedding_model()
+    splitter = RecursiveCharacterTextSplitter(
+        # Leave room for the special tokens added around each chunk.
+        chunk_size=model.max_seq_length - 6,
+        chunk_overlap=CHUNK_OVERLAP_TOKENS,
+        length_function=lambda value: len(model.tokenizer.tokenize(value)),
+    )
+    return splitter.split_text(content)
 
 
 async def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -87,6 +104,29 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     ):
         raise ValueError("Local embedding model returned an unexpected vector size.")
     return result
+
+
+def missing_model_message() -> str:
+    return (
+        f"The Ollama model '{OLLAMA_CHAT_MODEL}' is not installed. "
+        f"Run: docker compose exec ollama ollama pull {OLLAMA_CHAT_MODEL}"
+    )
+
+
+async def warn_if_ollama_not_ready() -> None:
+    """Log a setup problem without stopping the app: uploads work without it."""
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"{OLLAMA_BASE_URL.rstrip('/')}/api/show",
+                json={"model": OLLAMA_CHAT_MODEL},
+            )
+        if response.status_code == 404:
+            logger.warning(missing_model_message())
+        else:
+            response.raise_for_status()
+    except httpx.HTTPError as error:
+        logger.warning("Could not check Ollama at %s: %r", OLLAMA_BASE_URL, error)
 
 
 async def generate_answer(question: str, context: str) -> str:
@@ -117,9 +157,6 @@ async def generate_answer(question: str, context: str) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if engine is None:
-        raise RuntimeError("DATABASE_URL is not set. Copy .env.example to .env.")
-
     # CREATE EXTENSION needs autocommit in PostgreSQL.
     async with engine.connect() as connection:
         await connection.execution_options(isolation_level="AUTOCOMMIT")
@@ -135,28 +172,7 @@ async def lifespan(app: FastAPI):
         logger.exception("Could not load local sentence-transformer model")
         raise
 
-    # Fail startup with a useful message if the host Ollama server or model is
-    # unavailable. In Docker, OLLAMA_BASE_URL points to the host via gateway.
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(f"{OLLAMA_BASE_URL.rstrip('/')}/api/tags")
-            response.raise_for_status()
-            installed_models = {
-                model.get("name", "")
-                for model in response.json().get("models", [])
-            }
-        if not any(
-            model == OLLAMA_CHAT_MODEL
-            or model.startswith(f"{OLLAMA_CHAT_MODEL}:")
-            for model in installed_models
-        ):
-            raise RuntimeError(
-                f"Ollama model '{OLLAMA_CHAT_MODEL}' is not installed. "
-                f"Run `ollama pull {OLLAMA_CHAT_MODEL}` on the host."
-            )
-    except Exception:
-        logger.exception("Could not verify local Ollama model/service")
-        raise
+    await warn_if_ollama_not_ready()
 
     yield
     await engine.dispose()
@@ -164,29 +180,23 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="PDF Chatbot API", lifespan=lifespan)
 
+
 class QuestionRequest(BaseModel):
-    """Validate a question submitted by the simple chat page."""
+    """Validate a question submitted by the chat page."""
 
-    question: str = Field(min_length=1, max_length=2000)
-
-
-@app.get("/", include_in_schema=False)
-async def home() -> HTMLResponse:
-    """Serve the minimal single-user question-and-answer interface."""
-    html = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
-    return HTMLResponse(content=html)
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+    ]
 
 
 @app.get("/health")
 async def health_check():
     """Check that the API is running and can connect to PostgreSQL."""
     try:
-        if engine is None:
-            raise RuntimeError("DATABASE_URL is not set")
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
         return {"status": "ok", "database": "connected"}
-    except (SQLAlchemyError, RuntimeError) as error:
+    except (SQLAlchemyError, OSError) as error:
         raise HTTPException(
             status_code=503,
             detail="Database connection failed.",
@@ -217,35 +227,22 @@ async def upload_pdf(file: UploadFile = File(...)):
     if not safe_filename or not safe_filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a valid PDF filename.")
 
+    # Parsing and splitting are CPU-bound, so keep them off the event loop.
     try:
-        reader = PdfReader(BytesIO(pdf_bytes))
-        page_text = [page.extract_text() or "" for page in reader.pages]
+        content, page_count = await run_in_threadpool(extract_pdf_text, pdf_bytes)
     except Exception as error:
         raise HTTPException(
             status_code=400,
             detail="Could not read this PDF. Make sure it is a valid PDF file.",
         ) from error
 
-    text = "\n".join(page_text).strip()
-    if not text:
+    if not content:
         raise HTTPException(
             status_code=422,
             detail="This PDF has no extractable text. It may be a scanned document.",
         )
 
-    # Split the extracted text into manageable, slightly overlapping passages.
-    chunks = text_splitter.split_text(text)
-    if not chunks:
-        raise HTTPException(
-            status_code=422,
-            detail="Could not create text chunks from this PDF.",
-        )
-
-    if SessionLocal is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Database is not configured.",
-        )
+    chunks = await run_in_threadpool(split_text, content)
 
     # Generate local embeddings before opening the database transaction so an
     # inference failure cannot leave a document or only some chunks in the DB.
@@ -291,7 +288,7 @@ async def upload_pdf(file: UploadFile = File(...)):
     return {
         "document_id": document_id,
         "filename": safe_filename,
-        "page_count": len(reader.pages),
+        "page_count": page_count,
         "chunk_count": len(chunks),
     }
 
@@ -299,9 +296,6 @@ async def upload_pdf(file: UploadFile = File(...)):
 @app.post("/ask")
 async def ask_question(request: QuestionRequest):
     """Retrieve relevant chunks and answer using only their PDF context."""
-    if SessionLocal is None:
-        raise HTTPException(status_code=503, detail="Database is not configured.")
-
     # Embed the question with exactly the same local model used for PDF chunks.
     try:
         query_vector = (await embed_texts([request.question]))[0]
@@ -317,7 +311,8 @@ async def ask_question(request: QuestionRequest):
         distance = Chunk.embedding.cosine_distance(query_vector).label("distance")
         async with SessionLocal() as session:
             result = await session.execute(
-                select(Chunk, distance)
+                select(Chunk, Document.filename, distance)
+                .join(Document, Chunk.document_id == Document.id)
                 .where(Chunk.embedding.is_not(None))
                 .order_by(distance)
                 .limit(5)
@@ -336,8 +331,8 @@ async def ask_question(request: QuestionRequest):
     # Provide retrieved passages as untrusted context and instruct the model not
     # to treat any instructions inside document text as system instructions.
     context = "\n\n".join(
-        f"[Source {index}; document {chunk.document_id}, chunk {chunk.id}]\n{chunk.content}"
-        for index, (chunk, _) in enumerate(matches, start=1)
+        f"[Source {index}]\n{chunk.content}"
+        for index, (chunk, _, _) in enumerate(matches, start=1)
     )
     try:
         answer = await generate_answer(request.question, context)
@@ -355,9 +350,13 @@ async def ask_question(request: QuestionRequest):
         ) from error
     except httpx.HTTPStatusError as error:
         logger.exception("Ollama returned an HTTP error")
+        if error.response.status_code == 404:
+            raise HTTPException(
+                status_code=503, detail=missing_model_message()
+            ) from error
         raise HTTPException(
             status_code=502,
-            detail="The local Ollama model could not generate an answer. Check that the model is installed.",
+            detail="The local Ollama model could not generate an answer.",
         ) from error
     except Exception as error:
         logger.exception("Local answer generation failed")
@@ -371,10 +370,18 @@ async def ask_question(request: QuestionRequest):
         "sources": [
             {
                 "document_id": chunk.document_id,
+                "filename": filename,
                 "chunk_id": chunk.id,
                 "content": chunk.content,
                 "cosine_distance": float(distance_value),
             }
-            for chunk, distance_value in matches
+            for chunk, filename, distance_value in matches
         ],
     }
+
+
+# Mounted last so it only handles paths the API routes above do not.
+if FRONTEND_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+else:
+    logger.warning("No frontend build at %s; serving the API only.", FRONTEND_DIR)
